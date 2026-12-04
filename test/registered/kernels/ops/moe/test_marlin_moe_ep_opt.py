@@ -133,8 +133,12 @@ class TestMarlinMoeEpOpt(unittest.TestCase):
                 )
                 active_mask = topk_ids.reshape(-1) >= 0
                 if active_mask.any():
+                    # CUDA-JIT situ_and_mul_active uses tanhf/sigmoid, allowing 1-ULP bf16 rounding vs Triton.
                     torch.testing.assert_close(
-                        out_act[active_mask], out_ref[active_mask], atol=0, rtol=0
+                        out_act[active_mask],
+                        out_ref[active_mask],
+                        atol=2e-2,
+                        rtol=5e-2,
                     )
 
                 # Verify masked topk sum ignores NaN/garbage inactive rows.
