@@ -138,5 +138,314 @@ def test_decode_partials_reads_mxfp8_cache_as_its_bf16_dequant(qlen, monkeypatch
     torch.testing.assert_close(mxfp8, bf16, rtol=0, atol=0)
 
 
+_E2M1_TABLE = [
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+]
+
+
+def _make_nvfp4_weights(num_experts, n, k, device):
+    nibbles = torch.randint(
+        0, 16, (num_experts, n, k), dtype=torch.uint8, device=device
+    )
+    packed = nibbles[..., 0::2] | (nibbles[..., 1::2] << 4)
+    scale_raw = torch.randint(
+        0, 127, (num_experts, n, k // 16), dtype=torch.uint8, device=device
+    )
+    # Force explicit zero scales to verify zero-guarding in nvfp4_scale.
+    scale_raw[:, 0, 0] = 0
+    scales = scale_raw.view(torch.float8_e4m3fn)
+    lut = torch.tensor(_E2M1_TABLE, dtype=torch.float32, device=device)
+    vals = lut[nibbles.long()].view(num_experts, n, k // 16, 16)
+    ref = (vals * scales.float().unsqueeze(-1)).view(num_experts, n, k).bfloat16()
+    return packed, scales, ref
+
+
+def _make_mxfp8_weights(num_experts, n, k, device):
+    w = (torch.randn((num_experts, n, k), device=device) * 1.5).to(torch.float8_e4m3fn)
+    exp = torch.randint(
+        120, 134, (num_experts, n, k // 32), dtype=torch.uint8, device=device
+    )
+    ref = (
+        (
+            w.float().view(num_experts, n, k // 32, 32)
+            * torch.exp2(exp.float() - 127.0)[..., None]
+        )
+        .view(num_experts, n, k)
+        .bfloat16()
+    )
+    return w, exp, ref
+
+
+@pytest.mark.parametrize("shape", [(4, 128, 80), (4, 256, 128)])
+def test_marlin_dequant_nvfp4_exact(shape):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("needs SM80+")
+    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+
+    torch.manual_seed(0)
+    packed, scales, ref = _make_nvfp4_weights(*shape, device="cuda")
+    marlin = marlin_sm90.repack(packed, scales)
+    out = marlin_sm90.dequant(marlin, shape[1], shape[2])
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("shape", [(4, 128, 96), (4, 256, 128)])
+def test_marlin_dequant_mxfp8_exact(shape):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("needs SM80+")
+    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+
+    torch.manual_seed(1)
+    w, exp, ref = _make_mxfp8_weights(*shape, device="cuda")
+    marlin = marlin_sm90.repack_mxfp8(w, exp)
+    out = marlin_sm90.dequant(marlin, shape[1], shape[2])
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("nvfp4", [True, False])
+@pytest.mark.parametrize("inter", [1152, 2304])
+def test_swiglu_fake_quantize_sorted_parity(nvfp4, inter):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0):
+        pytest.skip("needs SM80+")
+    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.moe.inkling_moe import compute_grouped_gemm_metadata
+
+    torch.manual_seed(2)
+    tokens, top_k, num_global, num_local, start = 64, 8, 32, 8, 8
+    n = tokens * top_k
+    ids = torch.randint(
+        0, num_global, (tokens, top_k), dtype=torch.int32, device="cuda"
+    )
+    weights = torch.rand((tokens, top_k), dtype=torch.float32, device="cuda")
+    flat = ids.flatten()
+    gammas = weights.flatten()
+    sorted_ids, perm = torch.sort(flat.to(torch.int16), stable=True)
+    _, offsets_all, _, _ = compute_grouped_gemm_metadata(
+        sorted_ids, num_global, block_size_m=128
+    )
+    offsets = offsets_all[start : start + num_local + 1]
+    dst2src = perm.to(torch.int32)
+    base = int(offsets[0].item())
+    local_rows = int((offsets[-1] - offsets[0]).item())
+
+    acc_src = torch.randn((n, 2 * inter), dtype=torch.bfloat16, device="cuda")
+    acc_sorted = torch.empty_like(acc_src)
+    acc_sorted[:local_rows] = acc_src[dst2src[base : base + local_rows].long()]
+    caps = (4.0, 25.0)
+    if nvfp4:
+        x_amax = torch.rand(tokens, dtype=torch.float32, device="cuda") + 0.5
+        w_amax = torch.rand(num_local, dtype=torch.float32, device="cuda") + 0.5
+        w_denom = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+        ref_y, ref_amax = marlin_sm90.swiglu_fake_quantize(
+            acc_src,
+            flat,
+            gammas,
+            (x_amax, w_amax, w_denom),
+            start,
+            num_local,
+            top_k,
+            caps,
+        )
+        got_y, got_amax = marlin_sm90.swiglu_fake_quantize_sorted(
+            acc_sorted,
+            flat,
+            dst2src,
+            gammas,
+            offsets,
+            (x_amax, w_amax, w_denom),
+            start,
+            num_local,
+            top_k,
+            caps,
+        )
+        idx = dst2src[base : base + local_rows].long()
+        torch.testing.assert_close(got_y[:local_rows], ref_y[idx], rtol=0, atol=0)
+        torch.testing.assert_close(got_amax[:local_rows], ref_amax[idx], rtol=0, atol=0)
+    else:
+        ref_y = marlin_sm90.swiglu_fake_quantize_mxfp8(
+            acc_src, flat, gammas, start, num_local, caps
+        )
+        got_y = marlin_sm90.swiglu_fake_quantize_sorted_mxfp8(
+            acc_sorted, dst2src, gammas, offsets, num_local, caps
+        )
+        idx = dst2src[base : base + local_rows].long()
+        torch.testing.assert_close(got_y[:local_rows], ref_y[idx], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("nvfp4", [True, False])
+@pytest.mark.parametrize("routing_mode", ["balanced", "skewed", "empty_rank"])
+def test_grouped_source_parity_and_cuda_graph(nvfp4, routing_mode):
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() != (9, 0)
+        or not hasattr(torch, "_grouped_mm")
+    ):
+        pytest.skip("needs SM90 with torch._grouped_mm")
+    from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+    from sglang.kernels.ops.moe.inkling_moe import compute_grouped_gemm_metadata
+
+    torch.manual_seed(3)
+    tokens, top_k, num_global, num_local, start = 128, 8, 32, 8, 8
+    hidden, inter = 256, 128
+    caps = (4.0, 25.0)
+    x = torch.randn((tokens, hidden), dtype=torch.bfloat16, device="cuda") * 0.5
+    weights = torch.softmax(
+        torch.randn((tokens, top_k), dtype=torch.float32, device="cuda"), dim=-1
+    )
+
+    if nvfp4:
+        w13_p, w13_s, _ = _make_nvfp4_weights(num_local, 2 * inter, hidden, "cuda")
+        w2_p, w2_s, _ = _make_nvfp4_weights(num_local, hidden, inter, "cuda")
+        marlin_w13 = marlin_sm90.repack(w13_p, w13_s)
+        marlin_w2 = marlin_sm90.repack(w2_p, w2_s)
+        w13_amax = torch.rand(num_local, dtype=torch.float32, device="cuda") + 0.5
+        w2_amax = torch.rand(num_local, dtype=torch.float32, device="cuda") + 0.5
+        w13_denom = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+        w2_denom = torch.tensor([1.0], dtype=torch.float32, device="cuda")
+    else:
+        w13_p, w13_s, _ = _make_mxfp8_weights(num_local, 2 * inter, hidden, "cuda")
+        w2_p, w2_s, _ = _make_mxfp8_weights(num_local, hidden, inter, "cuda")
+        marlin_w13 = marlin_sm90.repack_mxfp8(w13_p, w13_s)
+        marlin_w2 = marlin_sm90.repack_mxfp8(w2_p, w2_s)
+        w13_amax = w2_amax = w13_denom = w2_denom = None
+
+    def make_ids(mode):
+        if mode == "balanced":
+            return torch.randint(
+                0, num_global, (tokens, top_k), dtype=torch.int32, device="cuda"
+            )
+        if mode == "skewed":
+            # Only 2 local experts receive tokens; mimics single-token dummy capture.
+            ids = torch.full((tokens, top_k), start, dtype=torch.int32, device="cuda")
+            ids[:, 1] = start + 3
+            ids[:, 2:] = 0
+            return ids
+        return torch.zeros((tokens, top_k), dtype=torch.int32, device="cuda")
+
+    def run_baseline(x_in, ids_in, w_in):
+        flat = ids_in.flatten()
+        sorted_ids, perm = torch.sort(flat.to(torch.int16), stable=True)
+        counts_all, offsets_all, _, _ = compute_grouped_gemm_metadata(
+            sorted_ids, num_global, block_size_m=128
+        )
+        counts = counts_all[start : start + num_local]
+        offsets = offsets_all[start : start + num_local + 1]
+        dst2src = perm.to(torch.int32)
+        routing = marlin_sm90.route(counts, offsets, flat.numel(), tokens, dst2src)
+        if nvfp4:
+            xq, x_amax = experts_sm90.fake_quantize(x_in.contiguous())
+        else:
+            xq = experts_sm90.fake_quantize_mxfp8(x_in.contiguous())
+        acc = marlin_sm90.gemm(xq, marlin_w13, 2 * inter, routing, top_k)
+        if nvfp4:
+            h, h_amax = marlin_sm90.swiglu_fake_quantize(
+                acc,
+                flat,
+                w_in.flatten(),
+                (x_amax, w13_amax, w13_denom),
+                start,
+                num_local,
+                top_k,
+                caps,
+            )
+            scales = (h_amax, w2_amax, w2_denom)
+        else:
+            h = marlin_sm90.swiglu_fake_quantize_mxfp8(
+                acc, flat, w_in.flatten(), start, num_local, caps
+            )
+            scales = (None, None, None)
+        down = marlin_sm90.gemm(h, marlin_w2, hidden, routing, 1)
+        return marlin_sm90.source_partial(down, flat, scales, start, num_local, top_k)
+
+    def run_grouped(x_in, ids_in, w_in):
+        flat = ids_in.flatten()
+        sorted_ids, perm = torch.sort(flat.to(torch.int16), stable=True)
+        _, offsets_all, _, _ = compute_grouped_gemm_metadata(
+            sorted_ids, num_global, block_size_m=128
+        )
+        offsets = offsets_all[start : start + num_local + 1]
+        dst2src = perm.to(torch.int32)
+        local_offs = (offsets[1:] - offsets[0]).to(torch.int32)
+        if nvfp4:
+            xq, x_amax = experts_sm90.fake_quantize(x_in.contiguous())
+        else:
+            xq = experts_sm90.fake_quantize_mxfp8(x_in.contiguous())
+        x_sorted, local_src2dst = marlin_sm90.gather_local_rows(
+            xq, dst2src, offsets, top_k
+        )
+        w13_bf16 = marlin_sm90.dequant(marlin_w13, 2 * inter, hidden)
+        acc = torch._grouped_mm(
+            x_sorted,
+            w13_bf16.transpose(1, 2),
+            offs=local_offs,
+            out_dtype=torch.bfloat16,
+        )
+        if nvfp4:
+            h, h_amax = marlin_sm90.swiglu_fake_quantize_sorted(
+                acc,
+                flat,
+                dst2src,
+                w_in.flatten(),
+                offsets,
+                (x_amax, w13_amax, w13_denom),
+                start,
+                num_local,
+                top_k,
+                caps,
+            )
+            scales = (h_amax, w2_amax, w2_denom)
+        else:
+            h = marlin_sm90.swiglu_fake_quantize_sorted_mxfp8(
+                acc, dst2src, w_in.flatten(), offsets, num_local, caps
+            )
+            scales = (None, None, None)
+        w2_bf16 = marlin_sm90.dequant(marlin_w2, hidden, inter)
+        down = torch._grouped_mm(
+            h, w2_bf16.transpose(1, 2), offs=local_offs, out_dtype=torch.bfloat16
+        )
+        return marlin_sm90.sorted_partial(
+            down, flat, local_src2dst, scales, start, num_local, top_k
+        )
+
+    # Capture with skewed dummy routing, replay with target routing_mode.
+    static_x = x.clone()
+    static_ids = make_ids("skewed")
+    static_w = weights.clone()
+    # Warmup outside capture so JIT kernels compile cleanly.
+    _ = run_grouped(static_x, static_ids, static_w)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        static_out = run_grouped(static_x, static_ids, static_w)
+
+    live_ids = make_ids(routing_mode)
+    static_ids.copy_(live_ids)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    ref = run_baseline(x, live_ids, weights)
+    if routing_mode == "empty_rank":
+        torch.testing.assert_close(static_out, ref, rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(static_out, ref, rtol=2e-2, atol=2e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
